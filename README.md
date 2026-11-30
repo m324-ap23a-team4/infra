@@ -4,7 +4,7 @@ Der lokale Stack startet MS1 (Ortschaften), MS2 (Immobilien) und je eine Postgre
 
 ## Einrichtung
 
-Voraussetzungen sind Git, Zugriff auf die drei Repos und eine laufende Docker-Engine mit Docker Compose v2 im Modus für Linux-Container. Die Ports 3001 und 3002 müssen frei sein.
+Voraussetzungen sind Git, Zugriff auf die drei Repos und eine laufende Docker-Engine mit Docker Compose v2 im Modus für Linux-Container. Die Ports 3001, 3002, 5433 und 5434 müssen frei sein.
 
 Die drei Repos als Nachbarordner auschecken. Sind sie bereits ausgecheckt, direkt in `infra` wechseln.
 
@@ -29,7 +29,7 @@ curl.exe --fail --show-error http://127.0.0.1:3002/health
 
 Unter macOS oder Linux `curl` verwenden. `docker compose ps` zeigt vier laufende, gesunde Container. Beide Endpunkte antworten mit HTTP 200, `status: ok` und der jeweiligen Service-ID `ms1` bzw. `ms2`.
 
-Die Datenbanken sind über das interne Compose-Netz erreichbar. MS2 ruft MS1 dort über `http://ms1:3000` auf.
+Die Datenbanken sind über das interne Compose-Netz erreichbar. Für lokale DB-Tests sind MS1s PostgreSQL unter `127.0.0.1:5433` und MS2s PostgreSQL unter `127.0.0.1:5434` erreichbar. MS2 ruft MS1 dort über `http://ms1:3000` auf.
 
 ## Fehlerbehebung und Stopp
 
@@ -38,7 +38,4 @@ Die Datenbanken sind über das interne Compose-Netz erreichbar. MS2 ruft MS1 dor
 - Ein bereits initialisiertes PostgreSQL-Volume behält sein ursprüngliches Passwort. Nach einer Änderung in `.env` das bisherige Passwort wiederherstellen oder das Passwort in PostgreSQL ändern.
 - `docker compose down` stoppt den Stack und behält die Daten in den benannten Volumes.
 
-## Verantwortung
-
-- **Phase A** · Teilgruppe B (Ops)
-- **Phase B** · Teilgruppe A (Dev)
+**Verantwortung:** Team Ops (Loris & Cedric)
