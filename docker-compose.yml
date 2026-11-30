@@ -1,0 +1,65 @@
+x-http-healthcheck: &http-healthcheck
+  test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+  interval: 5s
+  timeout: 3s
+  retries: 12
+
+x-postgres-healthcheck: &postgres-healthcheck
+  test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+  interval: 5s
+  timeout: 3s
+  retries: 12
+
+services:
+  ms1:
+    build: ../ms1
+    ports:
+      - "127.0.0.1:3001:3000"
+    environment:
+      DATABASE_URL: postgresql://ms1:${MS1_DB_PASSWORD:?Set MS1_DB_PASSWORD in .env}@db-ms1:5432/ms1
+    depends_on:
+      db-ms1:
+        condition: service_healthy
+    healthcheck: *http-healthcheck
+
+  db-ms1:
+    image: postgres:16-alpine
+    ports:
+      - "127.0.0.1:5433:5432"
+    environment:
+      POSTGRES_USER: ms1
+      POSTGRES_DB: ms1
+      POSTGRES_PASSWORD: ${MS1_DB_PASSWORD:?Set MS1_DB_PASSWORD in .env}
+    volumes:
+      - db_ms1_data:/var/lib/postgresql/data
+    healthcheck: *postgres-healthcheck
+
+  ms2:
+    build: ../ms2
+    ports:
+      - "127.0.0.1:3002:3000"
+    environment:
+      DATABASE_URL: postgresql://ms2:${MS2_DB_PASSWORD:?Set MS2_DB_PASSWORD in .env}@db-ms2:5432/ms2
+      MS1_URL: http://ms1:3000
+    depends_on:
+      db-ms2:
+        condition: service_healthy
+      ms1:
+        condition: service_healthy
+    healthcheck: *http-healthcheck
+
+  db-ms2:
+    image: postgres:16-alpine
+    ports:
+      - "127.0.0.1:5434:5432"
+    environment:
+      POSTGRES_USER: ms2
+      POSTGRES_DB: ms2
+      POSTGRES_PASSWORD: ${MS2_DB_PASSWORD:?Set MS2_DB_PASSWORD in .env}
+    volumes:
+      - db_ms2_data:/var/lib/postgresql/data
+    healthcheck: *postgres-healthcheck
+
+volumes:
+  db_ms1_data:
+  db_ms2_data:
