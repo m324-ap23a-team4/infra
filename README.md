@@ -50,14 +50,14 @@ Die Datenbanken sind über das interne Compose-Netz erreichbar. Für lokale DB-T
 - In GitHub unter **Settings → Environments** `staging` und `production` vor dem ersten Lauf einrichten. In `production` **Required reviewers** aktivieren. Die Production-Secrets ausschliesslich im Production-Environment hinterlegen.
 - Je Environment die Secrets `SSH_HOST`, `SSH_USER`, `SSH_PRIVATE_KEY`, `MS1_DB_PASSWORD` und `MS2_DB_PASSWORD` setzen. Für DB-Passwörter nur Buchstaben, Ziffern, Bindestriche und Unterstriche verwenden, damit sie direkt in der Datenbank-URL funktionieren.
 - Je Environment die Variable `SSH_KNOWN_HOSTS` mit dem über einen vertrauenswürdigen Zugang geprüften Host-Key für `SSH_HOST` und `DEPLOY_PUBLIC_HOST` mit dem öffentlichen DNS-Namen oder der IPv4-Adresse für die Healthchecks setzen.
-- Als **Repository-Variablen** `MS1_IMAGE_TAG` und `MS2_IMAGE_TAG` auf zwei publizierte `sha-<7>`-Tags setzen. Diese Werte steuern den automatischen Lauf bei einem Push auf `infra/main`. Ein Release aus einem Service-Repo kann über den manuellen Workflow ausgerollt werden.
+- Für private GHCR-Pakete in den Paket-Einstellungen unter **Manage Actions access** dem Repo `infra` Leserechte für beide Images geben. Der Staging-Job löst `latest` mit seinem kurzlebigen Workflow-Token auf.
 - In den Security Groups SSH und die Web-API-Ports 3001 und 3002 für den Deploy-Runner erreichbar machen. PostgreSQL bleibt im Compose-Netz `immo-net`.
 
 ### Ausrollen und kontrollieren
 
-1. Bei einem Push auf `main` verwendet der Workflow die Repository-Variablen. Unter **Actions → Deploy to AWS → Run workflow** mit Branch `main` lassen sich beide Release-Tags für einen gezielten Rollout angeben.
-2. Staging zieht die Images, wartet auf die Container-Healthchecks und prüft beide `/health`-Endpunkte vom Runner aus. Wenn `scripts/smoke-test.sh` im Checkout liegt, erhält es als Argumente den öffentlichen Host, den MS1-Tag und den MS2-Tag. Ein Fehler blockiert Production.
-3. Nach erfolgreichem Staging und Reviewer-Freigabe verwendet Production dasselbe Tag-Paar. Die Job Summary hält den Infra-Commit, die Image-Tags und die Health-URLs fest.
+1. Bei einem Push auf `main` sowie beim manuellen Standardwert `latest` ermittelt Staging für beide Images den veröffentlichten SHA-Tag. Der Workflow prüft, dass der SHA-Tag auf denselben GHCR-Manifest-Digest zeigt wie das ausgewählte `latest`. Unter **Actions → Deploy to AWS → Run workflow** mit Branch `main` sind auch konkrete `sha-<7>`-Tags möglich.
+2. Staging zieht die Images, wartet auf die Container-Healthchecks und prüft beide `/health`-Endpunkte und `GET /ortschaften` vom Runner aus. Wenn `scripts/smoke-test.sh` im Checkout liegt, erhält es als Argumente den öffentlichen Host, den MS1-Tag und den MS2-Tag. Ein Fehler blockiert Production.
+3. Nach erfolgreichem Staging und Reviewer-Freigabe verwendet Production dasselbe Tag-Paar. Die Job Summary hält den Infra-Commit, die Image-Tags und die Smoke-Test-URLs fest.
 
 Auf dem Zielhost im Deploy-Verzeichnis prüfen:
 
@@ -72,4 +72,4 @@ Die Pipeline legt auf EC2 eine nur für den Deploy-User lesbare `.env` mit Tags 
 
 ### Rollback
 
-Im manuellen Workflow die beiden zuletzt funktionierenden Tags aus der Job Summary eintragen. Der Rollback läuft über Staging und die Production-Freigabe. Wenn das frühere Tag-Paar wieder der Standard sein soll, zusätzlich die Repository-Variablen aktualisieren. Die DB-Volumes bleiben dabei bestehen. Die gewählten Images müssen mit dem vorhandenen Datenbankschema kompatibel sein.
+Im manuellen Workflow die beiden zuletzt funktionierenden Tags aus der Job Summary eintragen. Der Rollback läuft über Staging und die Production-Freigabe. Ein späterer Push auf `main` löst `latest` erneut auf. Die DB-Volumes bleiben dabei bestehen. Die gewählten Images müssen mit dem vorhandenen Datenbankschema kompatibel sein.

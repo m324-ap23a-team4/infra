@@ -6,12 +6,12 @@ on:
   workflow_dispatch:
     inputs:
       ms1_image_tag:
-        description: Published MS1 tag (sha-<7>)
-        required: true
+        description: MS1 tag (latest or sha-<7>)
+        default: latest
         type: string
       ms2_image_tag:
-        description: Published MS2 tag (sha-<7>)
-        required: true
+        description: MS2 tag (latest or sha-<7>)
+        default: latest
         type: string
 
 permissions:
@@ -27,6 +27,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: staging
+    permissions:
+      contents: read
+      packages: read
     outputs:
       ms1_image_tag: ${{ steps.release.outputs.ms1_image_tag }}
       ms2_image_tag: ${{ steps.release.outputs.ms2_image_tag }}
@@ -39,13 +42,48 @@ jobs:
         id: release
         shell: bash
         env:
-          MS1_IMAGE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.ms1_image_tag || vars.MS1_IMAGE_TAG }}
-          MS2_IMAGE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.ms2_image_tag || vars.MS2_IMAGE_TAG }}
+          GHCR_TOKEN: ${{ github.token }}
+          MS1_REQUESTED_TAG: ${{ inputs.ms1_image_tag || 'latest' }}
+          MS2_REQUESTED_TAG: ${{ inputs.ms2_image_tag || 'latest' }}
         run: |
-          if [[ ! "$MS1_IMAGE_TAG" =~ ^sha-[0-9a-f]{7}$ || ! "$MS2_IMAGE_TAG" =~ ^sha-[0-9a-f]{7}$ ]]; then
-            echo "::error::Set both image tags to published sha-<7> values."
-            exit 1
+          for tag in "$MS1_REQUESTED_TAG" "$MS2_REQUESTED_TAG"; do
+            if [[ "$tag" != latest && ! "$tag" =~ ^sha-[0-9a-f]{7}$ ]]; then
+              echo "::error::Use latest or a published sha-<7> tag."
+              exit 1
+            fi
+          done
+
+          if [[ "$MS1_REQUESTED_TAG" == latest || "$MS2_REQUESTED_TAG" == latest ]]; then
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            trap 'docker logout ghcr.io >/dev/null' EXIT
           fi
+
+          resolve_tag() {
+            local image="ghcr.io/m324-ap23a-team4/$1" requested="$2"
+            local digest revision tag
+            if [[ "$requested" != latest ]]; then
+              printf '%s\n' "$requested"
+              return
+            fi
+
+            digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:latest") || return 1
+            docker pull "$image@$digest" >&2 || return 1
+            revision=$(docker image inspect \
+              --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image@$digest") || return 1
+            if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::$image:latest has no valid OCI revision label." >&2
+              return 1
+            fi
+            tag="sha-${revision:0:7}"
+            if [[ "$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:$tag")" != "$digest" ]]; then
+              echo "::error::$image:$tag does not point to the selected latest manifest." >&2
+              return 1
+            fi
+            printf '%s\n' "$tag"
+          }
+
+          MS1_IMAGE_TAG=$(resolve_tag ms1 "$MS1_REQUESTED_TAG")
+          MS2_IMAGE_TAG=$(resolve_tag ms2 "$MS2_REQUESTED_TAG")
           printf 'ms1_image_tag=%s\nms2_image_tag=%s\n' "$MS1_IMAGE_TAG" "$MS2_IMAGE_TAG" >> "$GITHUB_OUTPUT"
           printf 'MS1_IMAGE_TAG=%s\nMS2_IMAGE_TAG=%s\n' "$MS1_IMAGE_TAG" "$MS2_IMAGE_TAG" >> "$GITHUB_ENV"
       - &deploy
@@ -100,24 +138,30 @@ jobs:
 
           ms1_url="http://$DEPLOY_PUBLIC_HOST:3001/health"
           ms2_url="http://$DEPLOY_PUBLIC_HOST:3002/health"
+          ortschaften_url="http://$DEPLOY_PUBLIC_HOST:3001/ortschaften"
           if [[ -f scripts/smoke-test.sh ]]; then
             env -u SSH_HOST -u SSH_USER -u SSH_PRIVATE_KEY -u MS1_DB_PASSWORD -u MS2_DB_PASSWORD \
               bash scripts/smoke-test.sh "$DEPLOY_PUBLIC_HOST" "$MS1_IMAGE_TAG" "$MS2_IMAGE_TAG"
           else
-            for url in "$ms1_url" "$ms2_url"; do
+            check_json() {
+              local url="$1" assertion="$2" code
               code=$(curl --fail --silent --show-error --max-time 10 --retry 3 --retry-connrefused \
-                --output /dev/null --write-out '%{http_code}' "$url")
-              if [[ "$code" != 200 ]]; then
-                echo "::error::Health endpoint returned HTTP $code."
-                exit 1
+                --output "$ssh_dir/response.json" --write-out '%{http_code}' "$url")
+              if [[ "$code" != 200 ]] || ! jq -e "$assertion" "$ssh_dir/response.json" >/dev/null; then
+                echo "::error::Smoke check failed for $url (HTTP $code or unexpected JSON)."
+                return 1
               fi
-            done
+            }
+            check_json "$ms1_url" '.status == "ok" and .service == "ms1"'
+            check_json "$ms2_url" '.status == "ok" and .service == "ms2"'
+            check_json "$ortschaften_url" 'type == "array"'
           fi
 
           {
             printf '### AWS deployment\n\nInfra commit: \x60%s\x60\n\n' "$GITHUB_SHA"
             printf -- '- MS1 \x60%s\x60 — [%s](%s)\n' "$MS1_IMAGE_TAG" "$ms1_url" "$ms1_url"
             printf -- '- MS2 \x60%s\x60 — [%s](%s)\n' "$MS2_IMAGE_TAG" "$ms2_url" "$ms2_url"
+            printf -- '- [%s](%s)\n' "$ortschaften_url" "$ortschaften_url"
           } >> "$GITHUB_STEP_SUMMARY"
 
   deploy-production:
