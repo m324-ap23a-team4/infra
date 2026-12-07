@@ -39,3 +39,37 @@ Die Datenbanken sind über das interne Compose-Netz erreichbar. Für lokale DB-T
 - `docker compose down` stoppt den Stack und behält die Daten in den benannten Volumes.
 
 **Verantwortung:** Team Ops (Loris & Cedric)
+
+## AWS-Deployment (P4)
+
+`infra` verwaltet das Deployment beider Services zentral. Compose beschreibt den gemeinsamen Stack inklusive Datenbanken, Netzwerk und Healthchecks. Die CI in `ms1` und `ms2` baut und publiziert die Images auf GHCR. Auf EC2 laufen die bereits publizierten Artefakte aus P3. Der jeweilige Image-Tag steht im Container als `APP_VERSION` bereit.
+
+### Einmalige Einrichtung
+
+- Zwei EC2-Hosts mit Docker Compose v2, Zugriff auf die GHCR-Pakete und einem SSH-Deploy-User mit Docker-Zugriff bereitstellen. Bei privaten Paketen auf EC2 vorher einen GHCR-Lesezugang für diesen User konfigurieren.
+- In GitHub unter **Settings → Environments** `staging` und `production` vor dem ersten Lauf einrichten. In `production` **Required reviewers** aktivieren. Die Production-Secrets ausschliesslich im Production-Environment hinterlegen.
+- Je Environment die Secrets `SSH_HOST`, `SSH_USER`, `SSH_PRIVATE_KEY`, `MS1_DB_PASSWORD` und `MS2_DB_PASSWORD` setzen. Für DB-Passwörter nur Buchstaben, Ziffern, Bindestriche und Unterstriche verwenden, damit sie direkt in der Datenbank-URL funktionieren.
+- Je Environment die Variable `SSH_KNOWN_HOSTS` mit dem über einen vertrauenswürdigen Zugang geprüften Host-Key für `SSH_HOST` und `DEPLOY_PUBLIC_HOST` mit dem öffentlichen DNS-Namen oder der IPv4-Adresse für die Healthchecks setzen.
+- Als **Repository-Variablen** `MS1_IMAGE_TAG` und `MS2_IMAGE_TAG` auf zwei publizierte `sha-<7>`-Tags setzen. Diese Werte steuern den automatischen Lauf bei einem Push auf `infra/main`. Ein Release aus einem Service-Repo kann über den manuellen Workflow ausgerollt werden.
+- In den Security Groups SSH und die Web-API-Ports 3001 und 3002 für den Deploy-Runner erreichbar machen. PostgreSQL bleibt im Compose-Netz `immo-net`.
+
+### Ausrollen und kontrollieren
+
+1. Bei einem Push auf `main` verwendet der Workflow die Repository-Variablen. Unter **Actions → Deploy to AWS → Run workflow** mit Branch `main` lassen sich beide Release-Tags für einen gezielten Rollout angeben.
+2. Staging zieht die Images, wartet auf die Container-Healthchecks und prüft beide `/health`-Endpunkte vom Runner aus. Wenn `scripts/smoke-test.sh` im Checkout liegt, erhält es als Argumente den öffentlichen Host, den MS1-Tag und den MS2-Tag. Ein Fehler blockiert Production.
+3. Nach erfolgreichem Staging und Reviewer-Freigabe verwendet Production dasselbe Tag-Paar. Die Job Summary hält den Infra-Commit, die Image-Tags und die Health-URLs fest.
+
+Auf dem Zielhost im Deploy-Verzeichnis prüfen:
+
+```sh
+cd ~/m324-deploy
+docker compose -f docker-compose.prod.yml ps
+docker compose -f docker-compose.prod.yml images
+docker compose -f docker-compose.prod.yml logs --tail=100
+```
+
+Die Pipeline legt auf EC2 eine nur für den Deploy-User lesbare `.env` mit Tags und Datenbankpasswörtern an. Zugangsdaten gehören weder ins Repo noch in Tickets oder Logs.
+
+### Rollback
+
+Im manuellen Workflow die beiden zuletzt funktionierenden Tags aus der Job Summary eintragen. Der Rollback läuft über Staging und die Production-Freigabe. Wenn das frühere Tag-Paar wieder der Standard sein soll, zusätzlich die Repository-Variablen aktualisieren. Die DB-Volumes bleiben dabei bestehen. Die gewählten Images müssen mit dem vorhandenen Datenbankschema kompatibel sein.
