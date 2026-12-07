@@ -1,0 +1,133 @@
+name: Deploy to AWS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ms1_image_tag:
+        description: Published MS1 tag (sha-<7>)
+        required: true
+        type: string
+      ms2_image_tag:
+        description: Published MS2 tag (sha-<7>)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aws-release
+  cancel-in-progress: false
+
+jobs:
+  deploy-staging:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: staging
+    outputs:
+      ms1_image_tag: ${{ steps.release.outputs.ms1_image_tag }}
+      ms2_image_tag: ${{ steps.release.outputs.ms2_image_tag }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select release tags
+        id: release
+        shell: bash
+        env:
+          MS1_IMAGE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.ms1_image_tag || vars.MS1_IMAGE_TAG }}
+          MS2_IMAGE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.ms2_image_tag || vars.MS2_IMAGE_TAG }}
+        run: |
+          if [[ ! "$MS1_IMAGE_TAG" =~ ^sha-[0-9a-f]{7}$ || ! "$MS2_IMAGE_TAG" =~ ^sha-[0-9a-f]{7}$ ]]; then
+            echo "::error::Set both image tags to published sha-<7> values."
+            exit 1
+          fi
+          printf 'ms1_image_tag=%s\nms2_image_tag=%s\n' "$MS1_IMAGE_TAG" "$MS2_IMAGE_TAG" >> "$GITHUB_OUTPUT"
+          printf 'MS1_IMAGE_TAG=%s\nMS2_IMAGE_TAG=%s\n' "$MS1_IMAGE_TAG" "$MS2_IMAGE_TAG" >> "$GITHUB_ENV"
+      - &deploy
+        name: Deploy and verify from outside EC2
+        shell: bash
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ vars.SSH_KNOWN_HOSTS }}
+          DEPLOY_PUBLIC_HOST: ${{ vars.DEPLOY_PUBLIC_HOST }}
+          MS1_DB_PASSWORD: ${{ secrets.MS1_DB_PASSWORD }}
+          MS2_DB_PASSWORD: ${{ secrets.MS2_DB_PASSWORD }}
+        run: |
+          : "${SSH_PRIVATE_KEY:?Missing SSH_PRIVATE_KEY}" "${SSH_KNOWN_HOSTS:?Missing SSH_KNOWN_HOSTS}"
+          if [[ ! "$SSH_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ||
+                ! "$DEPLOY_PUBLIC_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ||
+                ! "$SSH_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+            echo "::error::Configure valid SSH_HOST, SSH_USER and DEPLOY_PUBLIC_HOST values."
+            exit 1
+          fi
+          if [[ ! "$MS1_DB_PASSWORD" =~ ^[A-Za-z0-9_-]+$ || ! "$MS2_DB_PASSWORD" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "::error::DB passwords must use letters, digits, hyphens or underscores."
+            exit 1
+          fi
+
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          ssh_options=(-i "$ssh_dir/key" -o IdentitiesOnly=yes -o BatchMode=yes
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o ConnectTimeout=15)
+          target="$SSH_USER@$SSH_HOST"
+
+          ssh "${ssh_options[@]}" "$target" 'umask 077; mkdir -p m324-deploy'
+          scp "${ssh_options[@]}" docker-compose.prod.yml "$target:m324-deploy/"
+          if [[ -f scripts/smoke-test.sh ]]; then
+            scp "${ssh_options[@]}" scripts/smoke-test.sh "$target:m324-deploy/"
+          fi
+
+          printf 'MS1_IMAGE_TAG=%s\nMS2_IMAGE_TAG=%s\nMS1_DB_PASSWORD=%s\nMS2_DB_PASSWORD=%s\n' \
+            "$MS1_IMAGE_TAG" "$MS2_IMAGE_TAG" "$MS1_DB_PASSWORD" "$MS2_DB_PASSWORD" |
+            ssh "${ssh_options[@]}" "$target" 'set -eu
+              umask 077
+              cd m324-deploy
+              trap "rm -f .env.next" EXIT
+              cat > .env.next
+              docker compose --env-file .env.next -f docker-compose.prod.yml pull
+              mv -f .env.next .env
+              docker compose -f docker-compose.prod.yml up -d --wait --wait-timeout 180'
+
+          ms1_url="http://$DEPLOY_PUBLIC_HOST:3001/health"
+          ms2_url="http://$DEPLOY_PUBLIC_HOST:3002/health"
+          if [[ -f scripts/smoke-test.sh ]]; then
+            env -u SSH_HOST -u SSH_USER -u SSH_PRIVATE_KEY -u MS1_DB_PASSWORD -u MS2_DB_PASSWORD \
+              bash scripts/smoke-test.sh "$DEPLOY_PUBLIC_HOST" "$MS1_IMAGE_TAG" "$MS2_IMAGE_TAG"
+          else
+            for url in "$ms1_url" "$ms2_url"; do
+              code=$(curl --fail --silent --show-error --max-time 10 --retry 3 --retry-connrefused \
+                --output /dev/null --write-out '%{http_code}' "$url")
+              if [[ "$code" != 200 ]]; then
+                echo "::error::Health endpoint returned HTTP $code."
+                exit 1
+              fi
+            done
+          fi
+
+          {
+            printf '### AWS deployment\n\nInfra commit: \x60%s\x60\n\n' "$GITHUB_SHA"
+            printf -- '- MS1 \x60%s\x60 — [%s](%s)\n' "$MS1_IMAGE_TAG" "$ms1_url" "$ms1_url"
+            printf -- '- MS2 \x60%s\x60 — [%s](%s)\n' "$MS2_IMAGE_TAG" "$ms2_url" "$ms2_url"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-production:
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    env:
+      MS1_IMAGE_TAG: ${{ needs.deploy-staging.outputs.ms1_image_tag }}
+      MS2_IMAGE_TAG: ${{ needs.deploy-staging.outputs.ms2_image_tag }}
+    steps:
+      - *checkout
+      - *deploy
