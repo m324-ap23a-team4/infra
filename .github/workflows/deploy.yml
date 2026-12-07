@@ -1,0 +1,169 @@
+name: Deploy to AWS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ms1_image_tag:
+        description: MS1 tag (latest or sha-<7>)
+        default: latest
+        type: string
+      ms2_image_tag:
+        description: MS2 tag (latest or sha-<7>)
+        default: latest
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aws-release
+  cancel-in-progress: false
+
+jobs:
+  deploy-staging:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: staging
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      ms1_image_tag: ${{ steps.release.outputs.ms1_image_tag }}
+      ms2_image_tag: ${{ steps.release.outputs.ms2_image_tag }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select release tags
+        id: release
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          MS1_REQUESTED_TAG: ${{ inputs.ms1_image_tag || 'latest' }}
+          MS2_REQUESTED_TAG: ${{ inputs.ms2_image_tag || 'latest' }}
+        run: |
+          for tag in "$MS1_REQUESTED_TAG" "$MS2_REQUESTED_TAG"; do
+            if [[ "$tag" != latest && ! "$tag" =~ ^sha-[0-9a-f]{7}$ ]]; then
+              echo "::error::Use latest or a published sha-<7> tag."
+              exit 1
+            fi
+          done
+
+          if [[ "$MS1_REQUESTED_TAG" == latest || "$MS2_REQUESTED_TAG" == latest ]]; then
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            trap 'docker logout ghcr.io >/dev/null' EXIT
+          fi
+
+          resolve_tag() {
+            local image="ghcr.io/m324-ap23a-team4/$1" requested="$2"
+            local digest revision tag
+            if [[ "$requested" != latest ]]; then
+              printf '%s\n' "$requested"
+              return
+            fi
+
+            digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:latest") || return 1
+            docker pull "$image@$digest" >&2 || return 1
+            revision=$(docker image inspect \
+              --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image@$digest") || return 1
+            if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::$image:latest has no valid OCI revision label." >&2
+              return 1
+            fi
+            tag="sha-${revision:0:7}"
+            if [[ "$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:$tag")" != "$digest" ]]; then
+              echo "::error::$image:$tag does not point to the selected latest manifest." >&2
+              return 1
+            fi
+            printf '%s\n' "$tag"
+          }
+
+          MS1_IMAGE_TAG=$(resolve_tag ms1 "$MS1_REQUESTED_TAG")
+          MS2_IMAGE_TAG=$(resolve_tag ms2 "$MS2_REQUESTED_TAG")
+          printf 'ms1_image_tag=%s\nms2_image_tag=%s\n' "$MS1_IMAGE_TAG" "$MS2_IMAGE_TAG" >> "$GITHUB_OUTPUT"
+          printf 'MS1_IMAGE_TAG=%s\nMS2_IMAGE_TAG=%s\n' "$MS1_IMAGE_TAG" "$MS2_IMAGE_TAG" >> "$GITHUB_ENV"
+      - &deploy
+        name: Deploy and verify from outside EC2
+        shell: bash
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ vars.SSH_KNOWN_HOSTS }}
+          DEPLOY_PUBLIC_HOST: ${{ vars.DEPLOY_PUBLIC_HOST }}
+          MS1_DB_PASSWORD: ${{ secrets.MS1_DB_PASSWORD }}
+          MS2_DB_PASSWORD: ${{ secrets.MS2_DB_PASSWORD }}
+        run: |
+          : "${SSH_PRIVATE_KEY:?Missing SSH_PRIVATE_KEY}" "${SSH_KNOWN_HOSTS:?Missing SSH_KNOWN_HOSTS}"
+          if [[ ! "$SSH_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ||
+                ! "$DEPLOY_PUBLIC_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ||
+                ! "$SSH_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+            echo "::error::Configure valid SSH_HOST, SSH_USER and DEPLOY_PUBLIC_HOST values."
+            exit 1
+          fi
+          if [[ ! "$MS1_DB_PASSWORD" =~ ^[A-Za-z0-9_-]+$ || ! "$MS2_DB_PASSWORD" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "::error::DB passwords must use letters, digits, hyphens or underscores."
+            exit 1
+          fi
+
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          ssh_options=(-i "$ssh_dir/key" -o IdentitiesOnly=yes -o BatchMode=yes
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o ConnectTimeout=15)
+          target="$SSH_USER@$SSH_HOST"
+
+          ssh "${ssh_options[@]}" "$target" 'umask 077; mkdir -p m324-deploy'
+          scp "${ssh_options[@]}" docker-compose.prod.yml "$target:m324-deploy/"
+
+          printf 'MS1_IMAGE_TAG=%s\nMS2_IMAGE_TAG=%s\nMS1_DB_PASSWORD=%s\nMS2_DB_PASSWORD=%s\n' \
+            "$MS1_IMAGE_TAG" "$MS2_IMAGE_TAG" "$MS1_DB_PASSWORD" "$MS2_DB_PASSWORD" |
+            ssh "${ssh_options[@]}" "$target" 'set -eu
+              umask 077
+              cd m324-deploy
+              trap "rm -f .env.next" EXIT
+              cat > .env.next
+              docker compose --env-file .env.next -f docker-compose.prod.yml pull
+              mv -f .env.next .env
+              docker compose -f docker-compose.prod.yml up -d --wait --wait-timeout 180'
+
+          ms1_url="http://$DEPLOY_PUBLIC_HOST:3001/health"
+          ms2_url="http://$DEPLOY_PUBLIC_HOST:3002/health"
+          ortschaften_url="http://$DEPLOY_PUBLIC_HOST:3001/ortschaften"
+          # Verpflichtender Smoke-Test (team#33): /health inkl. Version, GET /ortschaften und
+          # Validierungspfad ms2 -> ms1, ohne Daten zu speichern. Ein Fehler beendet den Job,
+          # ein roter Staging-Test blockiert damit auch Production (needs: deploy-staging).
+          if [[ ! -f scripts/smoke-test.sh ]]; then
+            echo "::error::scripts/smoke-test.sh fehlt. Ohne Smoke-Test wird nicht freigegeben."
+            exit 1
+          fi
+          if ! env -u SSH_HOST -u SSH_USER -u SSH_PRIVATE_KEY -u MS1_DB_PASSWORD -u MS2_DB_PASSWORD \
+              bash scripts/smoke-test.sh "$DEPLOY_PUBLIC_HOST" "$MS1_IMAGE_TAG" "$MS2_IMAGE_TAG"; then
+            echo "::error::Smoke-Test gegen $DEPLOY_PUBLIC_HOST fehlgeschlagen (MS1 $MS1_IMAGE_TAG, MS2 $MS2_IMAGE_TAG)."
+            exit 1
+          fi
+
+          {
+            printf '### AWS deployment\n\nInfra commit: \x60%s\x60\n\n' "$GITHUB_SHA"
+            printf -- '- MS1 \x60%s\x60 — [%s](%s)\n' "$MS1_IMAGE_TAG" "$ms1_url" "$ms1_url"
+            printf -- '- MS2 \x60%s\x60 — [%s](%s)\n' "$MS2_IMAGE_TAG" "$ms2_url" "$ms2_url"
+            printf -- '- [%s](%s)\n' "$ortschaften_url" "$ortschaften_url"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-production:
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    env:
+      MS1_IMAGE_TAG: ${{ needs.deploy-staging.outputs.ms1_image_tag }}
+      MS2_IMAGE_TAG: ${{ needs.deploy-staging.outputs.ms2_image_tag }}
+    steps:
+      - *checkout
+      - *deploy
