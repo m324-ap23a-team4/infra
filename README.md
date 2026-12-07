@@ -56,7 +56,7 @@ Die Datenbanken sind über das interne Compose-Netz erreichbar. Für lokale DB-T
 ### Ausrollen und kontrollieren
 
 1. Bei einem Push auf `main` sowie beim manuellen Standardwert `latest` ermittelt Staging für beide Images den veröffentlichten SHA-Tag. Der Workflow prüft, dass der SHA-Tag auf denselben GHCR-Manifest-Digest zeigt wie das ausgewählte `latest`. Unter **Actions → Deploy to AWS → Run workflow** mit Branch `main` sind auch konkrete `sha-<7>`-Tags möglich.
-2. Staging zieht die Images, wartet auf die Container-Healthchecks und prüft beide `/health`-Endpunkte und `GET /ortschaften` vom Runner aus. Wenn `scripts/smoke-test.sh` im Checkout liegt, erhält es als Argumente den öffentlichen Host, den MS1-Tag und den MS2-Tag. Ein Fehler blockiert Production.
+2. Staging zieht die Images, wartet auf die Container-Healthchecks und führt danach vom Runner aus den verpflichtenden Smoke-Test `scripts/smoke-test.sh <host> <ms1-tag> <ms2-tag>` aus. Er prüft beide `/health`-Endpunkte inklusive `version` gleich dem deployten Tag, `GET /ortschaften` (JSON-Array) und den Validierungspfad ms2 → ms1 (`POST /immobilien` mit unbekannter UUID muss 400 «existiert nicht in MS1» liefern). Dabei wird nichts gespeichert. Fehlt das Skript oder scheitert eine Prüfung, wird der Job rot und Production ist blockiert.
 3. Nach erfolgreichem Staging und Reviewer-Freigabe verwendet Production dasselbe Tag-Paar. Die Job Summary hält den Infra-Commit, die Image-Tags und die Smoke-Test-URLs fest.
 
 Auf dem Zielhost im Deploy-Verzeichnis prüfen:
@@ -70,6 +70,17 @@ docker compose -f docker-compose.prod.yml logs --tail=100
 
 Die Pipeline legt auf EC2 eine nur für den Deploy-User lesbare `.env` mit Tags und Datenbankpasswörtern an. Zugangsdaten gehören weder ins Repo noch in Tickets oder Logs.
 
+### Smoke-Test lokal
+
+```sh
+./scripts/smoke-test.sh <host> [ms1-version] [ms2-version]
+./scripts/smoke-test.sh localhost sha-1a2b3c4 sha-5d6e7f8
+```
+
+Ohne Versionen werden diese nur angezeigt. Der Test bricht beim ersten Fehler mit Exit-Code 1 ab.
+
 ### Rollback
+
+**Voraussetzung:** Beide Tags müssen auf Images zeigen, deren `GET /health` ein `version`-Feld liefert. Das sind alle Images ab ms1#10 und ms2#8. Ältere Images melden keine Version, der Smoke-Test schlägt dann fehl und blockiert den Rollback. Zusätzlich müssen die Images mit dem vorhandenen Datenbankschema kompatibel sein.
 
 Im manuellen Workflow die beiden zuletzt funktionierenden Tags aus der Job Summary eintragen. Der Rollback läuft über Staging und die Production-Freigabe. Ein späterer Push auf `main` löst `latest` erneut auf. Die DB-Volumes bleiben dabei bestehen. Die gewählten Images müssen mit dem vorhandenen Datenbankschema kompatibel sein.

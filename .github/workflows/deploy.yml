@@ -121,9 +121,6 @@ jobs:
 
           ssh "${ssh_options[@]}" "$target" 'umask 077; mkdir -p m324-deploy'
           scp "${ssh_options[@]}" docker-compose.prod.yml "$target:m324-deploy/"
-          if [[ -f scripts/smoke-test.sh ]]; then
-            scp "${ssh_options[@]}" scripts/smoke-test.sh "$target:m324-deploy/"
-          fi
 
           printf 'MS1_IMAGE_TAG=%s\nMS2_IMAGE_TAG=%s\nMS1_DB_PASSWORD=%s\nMS2_DB_PASSWORD=%s\n' \
             "$MS1_IMAGE_TAG" "$MS2_IMAGE_TAG" "$MS1_DB_PASSWORD" "$MS2_DB_PASSWORD" |
@@ -139,22 +136,17 @@ jobs:
           ms1_url="http://$DEPLOY_PUBLIC_HOST:3001/health"
           ms2_url="http://$DEPLOY_PUBLIC_HOST:3002/health"
           ortschaften_url="http://$DEPLOY_PUBLIC_HOST:3001/ortschaften"
-          if [[ -f scripts/smoke-test.sh ]]; then
-            env -u SSH_HOST -u SSH_USER -u SSH_PRIVATE_KEY -u MS1_DB_PASSWORD -u MS2_DB_PASSWORD \
-              bash scripts/smoke-test.sh "$DEPLOY_PUBLIC_HOST" "$MS1_IMAGE_TAG" "$MS2_IMAGE_TAG"
-          else
-            check_json() {
-              local url="$1" assertion="$2" code
-              code=$(curl --fail --silent --show-error --max-time 10 --retry 3 --retry-connrefused \
-                --output "$ssh_dir/response.json" --write-out '%{http_code}' "$url")
-              if [[ "$code" != 200 ]] || ! jq -e "$assertion" "$ssh_dir/response.json" >/dev/null; then
-                echo "::error::Smoke check failed for $url (HTTP $code or unexpected JSON)."
-                return 1
-              fi
-            }
-            check_json "$ms1_url" '.status == "ok" and .service == "ms1"'
-            check_json "$ms2_url" '.status == "ok" and .service == "ms2"'
-            check_json "$ortschaften_url" 'type == "array"'
+          # Verpflichtender Smoke-Test (team#33): /health inkl. Version, GET /ortschaften und
+          # Validierungspfad ms2 -> ms1, ohne Daten zu speichern. Ein Fehler beendet den Job,
+          # ein roter Staging-Test blockiert damit auch Production (needs: deploy-staging).
+          if [[ ! -f scripts/smoke-test.sh ]]; then
+            echo "::error::scripts/smoke-test.sh fehlt. Ohne Smoke-Test wird nicht freigegeben."
+            exit 1
+          fi
+          if ! env -u SSH_HOST -u SSH_USER -u SSH_PRIVATE_KEY -u MS1_DB_PASSWORD -u MS2_DB_PASSWORD \
+              bash scripts/smoke-test.sh "$DEPLOY_PUBLIC_HOST" "$MS1_IMAGE_TAG" "$MS2_IMAGE_TAG"; then
+            echo "::error::Smoke-Test gegen $DEPLOY_PUBLIC_HOST fehlgeschlagen (MS1 $MS1_IMAGE_TAG, MS2 $MS2_IMAGE_TAG)."
+            exit 1
           fi
 
           {
