@@ -1,0 +1,102 @@
+{
+  "id": null,
+  "uid": "m324-immo-monitoring",
+  "title": "M324 Immobilienplattform – Monitoring (MS1 & MS2)",
+  "tags": ["m324", "prometheus", "ms1", "ms2"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-15m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Scrape Targets UP",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "up{job=~\"ms1|ms2\"}", "legendFormat": "{{job}}", "refId": "A" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "DOWN", "color": "red" }, "1": { "text": "UP", "color": "green" } } }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 1 }] }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Requests gesamt (MS1 & MS2)",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "targets": [
+        { "expr": "sum by (service) (http_requests_total)", "legendFormat": "{{service}}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "4xx / 5xx Fehler gesamt",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "sum by (service, status_class) (http_requests_total{status_class=~\"4xx|5xx\"})", "legendFormat": "{{service}} {{status_class}}", "refId": "A" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "0",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 1 }] }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Heap Memory (MB)",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [
+        { "expr": "nodejs_heap_size_used_bytes{job=~\"ms1|ms2\"} / 1024 / 1024", "legendFormat": "{{service}}", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "decmbytes", "decimals": 1 } }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Request-Rate (req/s) nach Service & Route",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [
+        { "expr": "sum by (service, method, route) (rate(http_requests_total[1m]))", "legendFormat": "{{service}} {{method}} {{route}}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "HTTP Statuscodes (2xx / 4xx / 5xx)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [
+        { "expr": "sum by (service, status_code) (rate(http_requests_total[1m]))", "legendFormat": "{{service}} HTTP {{status_code}}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "p95 Antwortzeit (ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum by (le, service) (rate(http_request_duration_seconds_bucket[1m]))) * 1000", "legendFormat": "{{service}} p95", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ms" } }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Prozess-CPU & Resident Memory (MB)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [
+        { "expr": "rate(process_cpu_seconds_total{job=~\"ms1|ms2\"}[1m]) * 100", "legendFormat": "{{service}} CPU %", "refId": "A" },
+        { "expr": "process_resident_memory_bytes{job=~\"ms1|ms2\"} / 1024 / 1024", "legendFormat": "{{service}} RSS MB", "refId": "B" }
+      ]
+    }
+  ]
+}

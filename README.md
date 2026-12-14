@@ -84,3 +84,12 @@ Ohne Versionen werden diese nur angezeigt. Der Test bricht beim ersten Fehler mi
 **Voraussetzung:** Beide Tags müssen auf Images zeigen, deren `GET /health` ein `version`-Feld liefert. Das sind alle Images ab ms1#10 und ms2#8. Ältere Images melden keine Version, der Smoke-Test schlägt dann fehl und blockiert den Rollback. Zusätzlich müssen die Images mit dem vorhandenen Datenbankschema kompatibel sein.
 
 Im manuellen Workflow die beiden zuletzt funktionierenden Tags aus der Job Summary eintragen. Der Rollback läuft über Staging und die Production-Freigabe. Ein späterer Push auf `main` löst `latest` erneut auf. Die DB-Volumes bleiben dabei bestehen. Die gewählten Images müssen mit dem vorhandenen Datenbankschema kompatibel sein.
+
+## Monitoring-Stack (`Z3-2`, Prometheus & Grafana)
+
+Das Compose-Overlay `docker-compose.monitoring.yml` startet Prometheus (`:9090`) und Grafana (`:3000`) im selben `immo-net`-Netzwerk und scrapt automatisch `ms1:3000/metrics` und `ms2:3000/metrics`. Das Dashboard *M324 Immobilienplattform – Monitoring* wird automatisch provisioniert.
+
+```sh
+# Lokal (mit docker-compose.yml) oder auf AWS (mit docker-compose.prod.yml):
+GRAFANA_ADMIN_PASSWORD=<eigenes_passwort> docker compose -f docker-compose.prod.yml -f docker-compose.monitoring.yml up -d
+```
