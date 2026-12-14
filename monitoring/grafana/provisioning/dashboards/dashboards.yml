@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: M324 Immobilienplattform
+    orgId: 1
+    folder: M324
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 15
+    options:
+      path: /var/lib/grafana/dashboards
